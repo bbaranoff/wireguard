@@ -1,0 +1,10 @@
+# wireguard - make deb: the package osmo-banc-wireguard, into dist/ (Ubuntu 24.04; needs dpkg-dev and debhelper).
+# Built in a copy: nothing is left beside the repository. -d: nothing is compiled, no build-essential needed.
+.PHONY: deb
+deb:
+	@command -v dpkg-buildpackage >/dev/null || { echo "sudo apt install dpkg-dev debhelper"; exit 1; }
+	@D="$$(mktemp -d)" && mkdir "$$D/src" \
+	  && tar --exclude=./dist --exclude=./.git -cf - . | tar -C "$$D/src" -xf - \
+	  && (cd "$$D/src" && dpkg-buildpackage -us -uc -b -d >"$$D/build.log" 2>&1 || { tail -20 "$$D/build.log"; exit 1; }) \
+	  && mkdir -p dist && cp "$$D"/osmo-banc-wireguard_*.deb dist/ && rm -r "$$D"
+	@ls -1 dist/osmo-banc-wireguard_*.deb
