@@ -24,6 +24,8 @@
 #   GET  /code               the code and its seconds left - 127.0.0.1 only,
 #                            never through the proxy (X-Forwarded-For refused)
 #   POST /noeud/agreger      {"code", "cle", "nom"} (public, via Apache)
+#   POST /noeud/telephone    {"code", "cle", "nom"} (public, via Apache): a PHONE (the WireGuard built into the app,
+#                            QR code osmo://wan): 10.99.0.10..254, the tunnel only - no Asterisk, no dialing code
 # Wrong codes: 5 per address per 15 min, 30 in all per hour, then 429.
 # =============================================================================
 import argparse
@@ -99,7 +101,9 @@ def sh(*a):
 
 def pris():
     """The 10.99.0.N already given: the live tunnel, its file, this service's state."""
-    n = set(etat())
+    e = etat()
+    n = {k for k in e if k}
+    n.update(int(x) for x in e.get(0, {}))
     txt = sh("wg", "show", WG_IF, "allowed-ips").stdout
     try:
         txt += open(WG_CONF).read()
@@ -127,6 +131,8 @@ def asterisk():
          " same => n,Dial(PJSIP/${EXTEN}@wan_n2_op1,60,rT)",
          " same => n,Congestion()"]
     for n, v in sorted(e.items()):
+        if not n:
+            continue                                # 0: the phones, not nodes
         ind, ep = v["indicatif"], "wan_n%d_op1" % n
         p += ["", "; ── noeud %d (%s, indicatif %s) : %s ──" % (n, "%s.%d" % (NET, n), ind, v.get("nom", "")),
               "[wan-id-n%d]" % n, "type=identify", "endpoint=" + ep, "match=%s.%d" % (NET, n), "",
@@ -160,7 +166,7 @@ def agreger(cle, nom):
     with verrou:
         e = etat()
         for n, v in e.items():
-            if v["cle"] == cle:
+            if n and v["cle"] == cle:
                 return n, v                     # the same node again: same answer
         libres = [n for n in sorted(INDICATIF) if n not in pris()]
         if not libres:
@@ -178,6 +184,32 @@ def agreger(cle, nom):
         asterisk()
         print("osmo-agregation : noeud %d (%s) agrege, indicatif %s" % (n, nom, v["indicatif"]), flush=True)
         return n, v
+
+
+def telephone(cle, nom):
+    """A phone of the app: an address of 10.99.0.10..254 in the tunnel, nothing else (it registers on a node by SIP)."""
+    with verrou:
+        e = etat()
+        tel = e.get(0, {})             # key 0 of the state: the phones, {N: {cle, nom, quand}}
+        for n, v in tel.items():
+            if v["cle"] == cle:
+                return int(n)
+        deja = pris() | {int(n) for n in tel}
+        libres = [n for n in range(10, 255) if n not in deja]
+        if not libres:
+            raise RuntimeError("plus d'adresse libre pour un telephone")
+        n = libres[0]
+        r = sh("wg", "set", WG_IF, "peer", cle, "allowed-ips", "%s.%d/32" % (NET, n))
+        if r.returncode:
+            raise RuntimeError("wg set : " + (r.stderr.strip() or "echec"))
+        with open(WG_CONF, "a") as f:
+            f.write("\n# telephone %s (10.99.0.%d, appli, par code le %s)\n[Peer]\nPublicKey = %s\nAllowedIPs = %s.%d/32\n"
+                    % (nom or "?", n, time.strftime("%Y-%m-%d %H:%M"), cle, NET, n))
+        tel[str(n)] = {"cle": cle, "nom": nom, "quand": int(time.time())}
+        e[0] = tel
+        sauver(e)
+        print("osmo-agregation : telephone %d (%s) dans le tunnel" % (n, nom), flush=True)
+        return n
 
 
 def trop(ip):
@@ -207,7 +239,7 @@ class Requete(BaseHTTPRequestHandler):
         self._json({"erreur": "inconnu"}, 404)
 
     def do_POST(self):
-        if self.path != "/noeud/agreger":
+        if self.path not in ("/noeud/agreger", "/noeud/telephone"):
             return self._json({"erreur": "inconnu"}, 404)
         ip = (self.headers.get("CF-Connecting-IP") or self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
               or self.client_address[0])
@@ -227,11 +259,19 @@ class Requete(BaseHTTPRequestHandler):
             echecs_tous.append(time.time())
             print("osmo-agregation : code refuse de %s" % ip, flush=True)
             return self._json({"erreur": "code faux ou expire (il change toutes les 5 minutes)"}, 403)
+        hub = sh("wg", "show", WG_IF, "public-key").stdout.strip()
+        if self.path == "/noeud/telephone":
+            try:
+                n = telephone(cle, nom)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                return self._json({"erreur": str(e)}, 500)
+            return self._json({"ok": True, "adresse": "%s.%d" % (NET, n), "reseau": NET + ".0/24", "hub_cle": hub,
+                               "endpoint": self.server.endpoint, "hub": NET + ".1",
+                               "noeuds": {str(k): "%s.%d" % (NET, k) for k in sorted([1, 2] + [k for k in etat() if k])}})
         try:
             n, v = agreger(cle, nom)
         except (RuntimeError, OSError, subprocess.SubprocessError) as e:
             return self._json({"erreur": str(e)}, 500)
-        hub = sh("wg", "show", WG_IF, "public-key").stdout.strip()
         self._json({"ok": True, "id": n, "adresse": "%s.%d" % (NET, n), "indicatif": v["indicatif"],
                     "hub_cle": hub, "endpoint": self.server.endpoint, "hub": NET + ".1",
                     "msisdn": "%d001XX" % n})
