@@ -1,0 +1,2 @@
+opt/GSM/wireguard/tools/osmo-agreger.sh usr/bin/osmo-agreger
+opt/GSM/wireguard/tools/osmo-agregation.py usr/bin/osmo-agregation

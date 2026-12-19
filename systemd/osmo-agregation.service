@@ -1,0 +1,14 @@
+# osmo-agregation - on the HUB only: the nodes join the WAN with the admin's turning code (tools/osmo-agregation.py).
+# Enable it on the hub: sudo cp /opt/GSM/wireguard/systemd/osmo-agregation.service /etc/systemd/system/ &&
+#                       sudo systemctl enable --now osmo-agregation
+[Unit]
+Description=osmo-agregation : agreger un noeud au WAN par code tournant (hub 10.99.0.1)
+After=network-online.target wg-quick@wg0.service
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/GSM/wireguard/tools/osmo-agregation.py --port 8095
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

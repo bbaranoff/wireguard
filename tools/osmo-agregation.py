@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+# =============================================================================
+# osmo-agregation.py - ON THE HUB (10.99.0.1): a node joins the WAN with a CODE.
+#
+# The code turns every 5 minutes; it is shown only to the administrator (the
+# console of the hub, GET /code from this machine). On the new node:
+#       sudo osmo-agreger CODE
+# sends its WireGuard public key with the code; the hub, if the code is good:
+#   1. gives it 10.99.0.N and a dialing code, accepts its key in wg0 (wg set,
+#      and in wg0.conf for the next start) - the tunnel is not restarted;
+#   2. writes ITS Asterisk part (pjsip_agregation.conf, extensions_agregation.conf,
+#      included once at the end of pjsip.conf / extensions.conf) and reloads
+#      pjsip and the dialplan - no restart, no call cut;
+#   3. answers the address, the dialing code, the hub's key and its endpoint.
+# A STAR: the nodes send the numbers of the other nodes (N001XX) to the hub,
+# which relays them. A node that arrives changes nothing on the others.
+#
+# The rest of the hub (the mesh blocks, the hand-written block of the Pi) is
+# never rewritten here: only the two *_agregation.conf files.
+#
+#   osmo-agregation.py [--port 8095] [--endpoint IP_PUBLIQUE[:PORT]]
+#   osmo-agregation.py --code        the current code (on the hub)
+# HTTP:
+#   GET  /code               the code and its seconds left - 127.0.0.1 only,
+#                            never through the proxy (X-Forwarded-For refused)
+#   POST /noeud/agreger      {"code", "cle", "nom"} (public, via Apache)
+# Wrong codes: 5 per address per 15 min, 30 in all per hour, then 429.
+# =============================================================================
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ETAT_DIR = "/var/lib/osmo-agregation"
+SECRET = ETAT_DIR + "/secret"
+ETAT = ETAT_DIR + "/noeuds.json"
+WG_IF = "wg0"
+WG_CONF = "/etc/wireguard/wg0.conf"
+AST = "/etc/asterisk"
+PERIODE = 300
+NET = "10.99.0"
+# the dialing code of node N: NN, except where NN would clash on the bench's dialplan
+# (33 with the 3XXX of the enrolled phones, 77 = out by the smartphone, 99 with _9.)
+INDICATIF = {2: "22", 3: "53", 4: "44", 5: "55", 6: "66", 7: "57", 8: "88", 9: "59"}
+verrou = threading.Lock()
+echecs = {}          # address -> [times]
+echecs_tous = []
+
+
+def secret():
+    os.makedirs(ETAT_DIR, mode=0o700, exist_ok=True)
+    if not os.path.exists(SECRET):
+        with open(os.open(SECRET, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write(secrets.token_hex(32))
+    return open(SECRET).read().strip().encode()
+
+
+def code_de(fenetre):
+    h = hmac.new(secret(), str(fenetre).encode(), hashlib.sha256).digest()
+    return "%06d" % (int.from_bytes(h[:8], "big") % 1000000)
+
+
+def code_courant():
+    t = int(time.time())
+    return code_de(t // PERIODE), PERIODE - t % PERIODE
+
+
+def code_bon(c):
+    f = int(time.time()) // PERIODE
+    return any(hmac.compare_digest(c, code_de(x)) for x in (f, f - 1))
+
+
+def etat():
+    try:
+        return {int(k): v for k, v in json.load(open(ETAT)).items()}
+    except (OSError, ValueError):
+        return {}
+
+
+def sauver(e):
+    tmp = ETAT + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({str(k): v for k, v in sorted(e.items())}, f, indent=1)
+    os.replace(tmp, ETAT)
+
+
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True, timeout=20)
+
+
+def pris():
+    """The 10.99.0.N already given: the live tunnel, its file, this service's state."""
+    n = set(etat())
+    txt = sh("wg", "show", WG_IF, "allowed-ips").stdout
+    try:
+        txt += open(WG_CONF).read()
+    except OSError:
+        pass
+    n.update(int(x) for x in re.findall(r"10\.99\.0\.(\d+)/32", txt))
+    return n | {1}
+
+
+def endpoint_defaut():
+    r = sh("ip", "-4", "route", "get", "1.1.1.1").stdout
+    m = re.search(r" src ([0-9.]+)", r)
+    return m.group(1) if m else ""
+
+
+def asterisk():
+    """The hub's part for the joined nodes, then a reload (pjsip, dialplan): no restart."""
+    e = etat()
+    p = ["; pjsip_agregation.conf - ecrit par osmo-agregation.py (les noeuds agreges par code), ne pas editer"]
+    x = ["; extensions_agregation.conf - ecrit par osmo-agregation.py, ne pas editer",
+         "; Etoile : un noeud agrege joint les autres par le hub, qui relaie.",
+         "[wan_in]",
+         "; un noeud agrege appelle le noeud 2 (le banc) : relaye",
+         "exten => _2001XX,1,NoOp(=== RELAIS HUB -> noeud 2 : ${EXTEN} ===)",
+         " same => n,Dial(PJSIP/${EXTEN}@wan_n2_op1,60,rT)",
+         " same => n,Congestion()"]
+    for n, v in sorted(e.items()):
+        ind, ep = v["indicatif"], "wan_n%d_op1" % n
+        p += ["", "; ── noeud %d (%s, indicatif %s) : %s ──" % (n, "%s.%d" % (NET, n), ind, v.get("nom", "")),
+              "[wan-id-n%d]" % n, "type=identify", "endpoint=" + ep, "match=%s.%d" % (NET, n), "",
+              "[%s]" % ep, "type=endpoint", "transport=transport-udp", "context=wan_in", "disallow=all",
+              "allow=gsm", "allow=alaw", "allow=ulaw", "aors=" + ep, "media_encryption=no", "direct_media=no",
+              "rtp_symmetric=yes", "force_rport=yes", "rewrite_contact=yes", "ice_support=no", "",
+              "[%s]" % ep, "type=aor", "contact=sip:%s.%d:5060" % (NET, n), "qualify_frequency=30",
+              "qualify_timeout=5.0"]
+        x += ["", "; ── noeud %d (%s, indicatif %s) ──" % (n, v.get("nom", ""), ind), "[wan_out]",
+              "exten => _%d001XX,1,NoOp(=== WAN OUT noeud %d : ${EXTEN} ===)" % (n, n),
+              " same => n,Dial(PJSIP/${EXTEN}@%s,60,rT)" % ep, " same => n,Congestion()",
+              "exten => _%sX.,1,NoOp(=== WAN OUT noeud %d : ${EXTEN:2} ===)" % (ind, n),
+              " same => n,Dial(PJSIP/${EXTEN:2}@%s,60,rT)" % ep, " same => n,Congestion()"]
+        for ctx in ("internal", "gsm_in", "wan_in"):
+            x += ["[%s]" % ctx, "exten => _%d001XX,1,Goto(wan_out,${EXTEN},1)" % n,
+                  "exten => _%s.,1,Goto(wan_out,${EXTEN},1)" % ind]
+    for nom, lignes, princ in (("pjsip_agregation.conf", p, "pjsip.conf"),
+                               ("extensions_agregation.conf", x, "extensions.conf")):
+        with open(os.path.join(AST, nom + ".tmp"), "w") as f:
+            f.write("\n".join(lignes) + "\n")
+        os.replace(os.path.join(AST, nom + ".tmp"), os.path.join(AST, nom))
+        chemin = os.path.join(AST, princ)
+        if ('#include "%s"' % nom) not in open(chemin).read():
+            with open(chemin, "a") as f:
+                f.write('\n; les noeuds agreges par code (osmo-agregation.py)\n#include "%s"\n' % nom)
+    sh("asterisk", "-rx", "pjsip reload")
+    sh("asterisk", "-rx", "dialplan reload")
+
+
+def agreger(cle, nom):
+    with verrou:
+        e = etat()
+        for n, v in e.items():
+            if v["cle"] == cle:
+                return n, v                     # the same node again: same answer
+        libres = [n for n in sorted(INDICATIF) if n not in pris()]
+        if not libres:
+            raise RuntimeError("plus de place sur le WAN (noeuds 2 a 9)")
+        n = libres[0]
+        r = sh("wg", "set", WG_IF, "peer", cle, "allowed-ips", "%s.%d/32" % (NET, n))
+        if r.returncode:
+            raise RuntimeError("wg set : " + (r.stderr.strip() or "echec"))
+        with open(WG_CONF, "a") as f:
+            f.write("\n# %s (noeud %d, agrege par code le %s)\n[Peer]\nPublicKey = %s\nAllowedIPs = %s.%d/32\n"
+                    % (nom or "noeud", n, time.strftime("%Y-%m-%d %H:%M"), cle, NET, n))
+        v = {"cle": cle, "nom": nom, "indicatif": INDICATIF[n], "quand": int(time.time())}
+        e[n] = v
+        sauver(e)
+        asterisk()
+        print("osmo-agregation : noeud %d (%s) agrege, indicatif %s" % (n, nom, v["indicatif"]), flush=True)
+        return n, v
+
+
+def trop(ip):
+    t = time.time()
+    echecs_tous[:] = [x for x in echecs_tous if t - x < 3600]
+    l = echecs[ip] = [x for x in echecs.get(ip, []) if t - x < 900]
+    return len(l) >= 5 or len(echecs_tous) >= 30
+
+
+class Requete(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _json(self, d, code=200):
+        b = json.dumps(d).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        if self.path == "/code" and not self.headers.get("X-Forwarded-For"):
+            c, reste = code_courant()
+            return self._json({"code": c, "reste": reste, "periode": PERIODE})
+        self._json({"erreur": "inconnu"}, 404)
+
+    def do_POST(self):
+        if self.path != "/noeud/agreger":
+            return self._json({"erreur": "inconnu"}, 404)
+        ip = (self.headers.get("CF-Connecting-IP") or self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+              or self.client_address[0])
+        if trop(ip):
+            return self._json({"erreur": "trop d'essais : attendez un quart d'heure"}, 429)
+        try:
+            d = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 4096)) or b"{}")
+        except ValueError:
+            return self._json({"erreur": "JSON illisible"}, 400)
+        code = str(d.get("code") or "").strip()
+        cle = str(d.get("cle") or "").strip()
+        nom = re.sub(r"[^\w .-]", "", str(d.get("nom") or ""))[:40]
+        if not re.fullmatch(r"[A-Za-z0-9+/]{42,43}=", cle) or len(base64.b64decode(cle)) != 32:
+            return self._json({"erreur": "cle publique WireGuard invalide"}, 400)
+        if not re.fullmatch(r"\d{6}", code) or not code_bon(code):
+            echecs.setdefault(ip, []).append(time.time())
+            echecs_tous.append(time.time())
+            print("osmo-agregation : code refuse de %s" % ip, flush=True)
+            return self._json({"erreur": "code faux ou expire (il change toutes les 5 minutes)"}, 403)
+        try:
+            n, v = agreger(cle, nom)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+            return self._json({"erreur": str(e)}, 500)
+        hub = sh("wg", "show", WG_IF, "public-key").stdout.strip()
+        self._json({"ok": True, "id": n, "adresse": "%s.%d" % (NET, n), "indicatif": v["indicatif"],
+                    "hub_cle": hub, "endpoint": self.server.endpoint, "hub": NET + ".1",
+                    "msisdn": "%d001XX" % n})
+
+
+def main():
+    ap = argparse.ArgumentParser(description="le hub du WAN : agreger un noeud par code tournant")
+    ap.add_argument("--port", type=int, default=8095)
+    ap.add_argument("--endpoint", default="", help="IP_PUBLIQUE[:PORT] du hub (defaut : celle de la route par defaut, :51820)")
+    ap.add_argument("--code", action="store_true", help="affiche le code courant et sort")
+    a = ap.parse_args()
+    if a.code:
+        c, reste = code_courant()
+        print("%s  (encore %d s)" % (c, reste))
+        return
+    if os.geteuid() != 0:
+        sys.exit("osmo-agregation : root (wg, /etc/asterisk)")
+    secret()
+    ep = a.endpoint or endpoint_defaut()
+    if ep and ":" not in ep:
+        ep += ":51820"
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), Requete)
+    srv.endpoint = ep
+    print("osmo-agregation : 127.0.0.1:%d, endpoint du hub %s" % (a.port, ep), flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

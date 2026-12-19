@@ -9,7 +9,7 @@ Rules-Requires-Root: no
 
 Package: osmo-banc-wireguard
 Architecture: all
-Depends: ${misc:Depends}, bash
+Depends: ${misc:Depends}, bash, python3, curl, wireguard-tools
 Description: GSM bench module wireguard: the encrypted tunnel of the WAN (10.99.0.x)
  A logical module of the GSM bench, taken out of osmo-operator. Its files are
  installed as they are into /opt/GSM/wireguard.
