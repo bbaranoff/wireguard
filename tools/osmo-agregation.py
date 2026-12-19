@@ -212,6 +212,48 @@ def telephone(cle, nom):
         return n
 
 
+def retirer(n):
+    """[2026-12-19] Undoes the link of node n (2..9) with the hub: its WireGuard peer (live and in wg0.conf, a copy
+    kept), its entry here, its Asterisk part (rewritten, reloaded). Lines written by hand in the hub's own Asterisk
+    configuration (the first nodes) are not touched: they are said."""
+    if not 2 <= n <= 9:
+        raise RuntimeError("noeud 2 a 9 seulement (1 est le hub)")
+    with verrou:
+        adr = "%s.%d/32" % (NET, n)
+        cles = [l.split("\t")[0] for l in sh("wg", "show", WG_IF, "allowed-ips").stdout.splitlines() if adr in l.split("\t")[-1].split()]
+        for c in cles:
+            sh("wg", "set", WG_IF, "peer", c, "remove")
+        lignes = open(WG_CONF).read().splitlines(keepends=True)
+        blocs, cour, notes = [], [], []
+        for l in lignes:
+            t = l.strip()
+            if t.startswith("#") or not t:
+                notes.append(l); continue
+            if t.startswith("["):
+                blocs.append(cour); cour = notes + [l]; notes = []
+            else:
+                cour += notes + [l]; notes = []
+        blocs.append(cour + notes)
+        garde = [b for b in blocs if not (any(x.strip().startswith("[Peer]") for x in b) and
+                                          any(re.match(r"\s*AllowedIPs\s*=.*\b%s\b" % re.escape(adr), x) for x in b))]
+        if len(garde) != len(blocs):
+            import shutil
+            shutil.copy2(WG_CONF, WG_CONF + ".avant-retrait-n%d" % n)
+            with open(WG_CONF + ".tmp", "w") as f:
+                f.write("".join("".join(b) for b in garde))
+            os.chmod(WG_CONF + ".tmp", 0o600)
+            os.replace(WG_CONF + ".tmp", WG_CONF)
+        e = etat()
+        avait = e.pop(n, None)
+        sauver(e)
+        asterisk()
+        main_conf = "".join(open(os.path.join(AST, f)).read() for f in ("pjsip.conf", "extensions.conf") if os.path.exists(os.path.join(AST, f)))
+        reste = ("wan_n%d_op1" % n) in main_conf
+        print("osmo-agregation : noeud %d retire (%d cle(s))" % (n, len(cles)), flush=True)
+        return {"ok": True, "n": n, "cles_retirees": len(cles), "etait_agrege": avait is not None,
+                "lignes_a_la_main": reste}
+
+
 def trop(ip):
     t = time.time()
     echecs_tous[:] = [x for x in echecs_tous if t - x < 3600]
@@ -239,6 +281,17 @@ class Requete(BaseHTTPRequestHandler):
         self._json({"erreur": "inconnu"}, 404)
 
     def do_POST(self):
+        # [2026-12-19] the hub's console only (osmo-web, 127.0.0.1, no proxy): undo a node's link
+        if self.path == "/noeud/retirer":
+            if self.headers.get("X-Forwarded-For") or self.headers.get("CF-Connecting-IP") or self.client_address[0] != "127.0.0.1":
+                return self._json({"erreur": "inconnu"}, 404)
+            try:
+                d = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 4096)) or b"{}")
+                return self._json(retirer(int(d.get("n"))))
+            except (ValueError, TypeError):
+                return self._json({"erreur": "n illisible"}, 400)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                return self._json({"erreur": str(e)}, 500)
         if self.path not in ("/noeud/agreger", "/noeud/telephone"):
             return self._json({"erreur": "inconnu"}, 404)
         ip = (self.headers.get("CF-Connecting-IP") or self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
