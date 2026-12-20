@@ -25,7 +25,16 @@
 #                            never through the proxy (X-Forwarded-For refused)
 #   POST /noeud/agreger      {"code", "cle", "nom"} (public, via Apache)
 #   POST /noeud/telephone    {"code", "cle", "nom"} (public, via Apache): a PHONE (the WireGuard built into the app,
-#                            QR code osmo://wan): 10.99.0.10..254, the tunnel only - no Asterisk, no dialing code
+#                            QR code osmo://wan): 10.99.0.10..127, the tunnel only - no Asterisk, no dialing code
+# [2026-12-20] THE CLIENTS OF c54x.org (signed in, not administrators): the app asks the hub's console (osmo-web
+# POST /api/wan, with the session) which asks here, from 127.0.0.1 only:
+#   POST /noeud/client       {"cle", "nom", "qui"}: an address of 10.99.0.128..254 (one per account: a new key replaces
+#                            the old one), the tunnel only
+#   GET  /ouverts            {"ouverts": [n...]}: the nodes the administrator opened to the clients
+#   POST /noeud/ouvrir       {"n", "ouvert"}: opens / closes node n to the clients (the admin app, via osmo-web)
+# By default a client reaches NOTHING through the tunnel (c54x.org itself stays on https); the firewall of the hub
+# (chains OSMO_CLIENTS / OSMO_CLIENTS_IN, rebuilt here at start and at each change) lets it reach, on an OPEN node
+# only, the ports of a user (PORTS_CLIENT); never 8090 (VTY, trunk), ssh, the hub.
 # Wrong codes: 5 per address per 15 min, 30 in all per hour, then 429.
 # =============================================================================
 import argparse
@@ -53,6 +62,12 @@ NET = "10.99.0"
 # the dialing code of node N: NN, except where NN would clash on the bench's dialplan
 # (33 with the 3XXX of the enrolled phones, 77 = out by the smartphone, 99 with _9.)
 INDICATIF = {2: "22", 3: "53", 4: "44", 5: "55", 6: "66", 7: "57", 8: "88", 9: "59"}
+OUVERTS = ETAT_DIR + "/ouverts.json"
+CLIENTS = range(128, 255)
+CLIENTS_CIDR = NET + ".128/25"
+# what a client may reach on an open node: the spectra (8081), the bench and the enrolment (8088), the frames (8080),
+# SIP and its RTP
+PORTS_CLIENT = [("tcp", "8081"), ("tcp", "8088"), ("tcp", "8080"), ("udp", "5060"), ("tcp", "5060"), ("udp", "10000:20000")]
 verrou = threading.Lock()
 echecs = {}          # address -> [times]
 echecs_tous = []
@@ -195,7 +210,7 @@ def telephone(cle, nom):
             if v["cle"] == cle:
                 return int(n)
         deja = pris() | {int(n) for n in tel}
-        libres = [n for n in range(10, 255) if n not in deja]
+        libres = [n for n in range(10, CLIENTS.start) if n not in deja]
         if not libres:
             raise RuntimeError("plus d'adresse libre pour un telephone")
         n = libres[0]
@@ -209,6 +224,93 @@ def telephone(cle, nom):
         e[0] = tel
         sauver(e)
         print("osmo-agregation : telephone %d (%s) dans le tunnel" % (n, nom), flush=True)
+        return n
+
+
+def ouverts():
+    try:
+        return sorted({int(x) for x in json.load(open(OUVERTS)) if 2 <= int(x) <= 9})
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def pare_feu():
+    """The clients' firewall on the hub, rebuilt whole from ouverts.json in one atomic iptables-restore (the chains
+    are never empty in between), then the jumps to it at the head of FORWARD and INPUT."""
+    r = ["*filter", ":OSMO_CLIENTS - [0:0]", ":OSMO_CLIENTS_IN - [0:0]"]
+    for ch in ("OSMO_CLIENTS", "OSMO_CLIENTS_IN"):
+        r.append("-A %s -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" % ch)
+    for n in ouverts():
+        for proto, port in PORTS_CLIENT:
+            r.append("-A OSMO_CLIENTS -d %s.%d -p %s --dport %s -j ACCEPT" % (NET, n, proto, port))
+    r += ["-A OSMO_CLIENTS -j DROP", "-A OSMO_CLIENTS_IN -j DROP", "COMMIT", ""]
+    p = subprocess.run(["iptables-restore", "-n"], input="\n".join(r), capture_output=True, text=True, timeout=20)
+    if p.returncode:
+        raise RuntimeError("iptables-restore : " + p.stderr.strip())
+    for ch, base in (("OSMO_CLIENTS", "FORWARD"), ("OSMO_CLIENTS_IN", "INPUT")):
+        regle = ["-i", WG_IF, "-s", CLIENTS_CIDR, "-j", ch]
+        if sh("iptables", "-C", base, *regle).returncode:
+            sh("iptables", "-I", base, "1", *regle)
+
+
+def ouvrir(n, ouvert):
+    if not 2 <= n <= 9:
+        raise RuntimeError("noeud 2 a 9 seulement")
+    with verrou:
+        o = set(ouverts())
+        (o.add if ouvert else o.discard)(n)
+        tmp = OUVERTS + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(sorted(o), f)
+        os.replace(tmp, OUVERTS)
+        pare_feu()
+    print("osmo-agregation : noeud %d %s aux clients" % (n, "ouvert" if ouvert else "ferme"), flush=True)
+    return {"ok": True, "ouverts": ouverts()}
+
+
+def retirer_pair(cle, n):
+    """Takes one peer out (live and in wg0.conf)."""
+    sh("wg", "set", WG_IF, "peer", cle, "remove")
+    adr = "%s.%d/32" % (NET, n)
+    t = open(WG_CONF).read()
+    t2 = re.sub(r"\n# [^\n]*\n\[Peer\]\nPublicKey = %s\nAllowedIPs = %s\n" % (re.escape(cle), re.escape(adr)), "\n", t)
+    if t2 != t:
+        with open(WG_CONF + ".tmp", "w") as f:
+            f.write(t2)
+        os.chmod(WG_CONF + ".tmp", 0o600)
+        os.replace(WG_CONF + ".tmp", WG_CONF)
+
+
+def client(cle, nom, qui):
+    """A client of c54x.org: one address of 10.99.0.128..254 per account (a new key - the app reinstalled - takes
+    the place of the old one), the tunnel only: the firewall decides what it reaches."""
+    with verrou:
+        e = etat()
+        tel = e.get(0, {})
+        for n, v in list(tel.items()):
+            if v.get("qui") == qui:
+                if v["cle"] == cle:
+                    return int(n)
+                retirer_pair(v["cle"], int(n))
+                del tel[n]
+                libres = [int(n)]
+                break
+        else:
+            deja = pris() | {int(n) for n in tel}
+            libres = [n for n in CLIENTS if n not in deja]
+        if not libres:
+            raise RuntimeError("plus d'adresse libre pour un client")
+        n = libres[0]
+        r = sh("wg", "set", WG_IF, "peer", cle, "allowed-ips", "%s.%d/32" % (NET, n))
+        if r.returncode:
+            raise RuntimeError("wg set : " + (r.stderr.strip() or "echec"))
+        with open(WG_CONF, "a") as f:
+            f.write("\n# client %s (10.99.0.%d, appli, c54x.org le %s)\n[Peer]\nPublicKey = %s\nAllowedIPs = %s.%d/32\n"
+                    % (re.sub(r"[^\w@.+-]", "", qui) or "?", n, time.strftime("%Y-%m-%d %H:%M"), cle, NET, n))
+        tel[str(n)] = {"cle": cle, "nom": nom, "qui": qui, "client": True, "quand": int(time.time())}
+        e[0] = tel
+        sauver(e)
+        print("osmo-agregation : client %d (%s) dans le tunnel" % (n, nom), flush=True)
         return n
 
 
@@ -274,7 +376,12 @@ class Requete(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    def _local(self):
+        return not (self.headers.get("X-Forwarded-For") or self.headers.get("CF-Connecting-IP")) and self.client_address[0] == "127.0.0.1"
+
     def do_GET(self):
+        if self.path == "/ouverts" and self._local():
+            return self._json({"ouverts": ouverts()})
         if self.path == "/code" and not self.headers.get("X-Forwarded-For"):
             c, reste = code_courant()
             return self._json({"code": c, "reste": reste, "periode": PERIODE})
@@ -292,6 +399,25 @@ class Requete(BaseHTTPRequestHandler):
                 return self._json({"erreur": "n illisible"}, 400)
             except (RuntimeError, OSError, subprocess.SubprocessError) as e:
                 return self._json({"erreur": str(e)}, 500)
+        if self.path in ("/noeud/client", "/noeud/ouvrir"):
+            if not self._local():
+                return self._json({"erreur": "inconnu"}, 404)
+            try:
+                d = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 4096)) or b"{}")
+                if self.path == "/noeud/ouvrir":
+                    return self._json(ouvrir(int(d.get("n")), bool(d.get("ouvert"))))
+                cle = str(d.get("cle") or "").strip()
+                qui = str(d.get("qui") or "").strip().lower()[:200]
+                if not re.fullmatch(r"[A-Za-z0-9+/]{42,43}=", cle) or len(base64.b64decode(cle)) != 32 or not qui:
+                    return self._json({"erreur": "cle ou compte invalide"}, 400)
+                n = client(cle, re.sub(r"[^\w .-]", "", str(d.get("nom") or ""))[:40], qui)
+            except (ValueError, TypeError):
+                return self._json({"erreur": "requete illisible"}, 400)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                return self._json({"erreur": str(e)}, 500)
+            return self._json({"ok": True, "adresse": "%s.%d" % (NET, n), "reseau": NET + ".0/24",
+                               "hub_cle": sh("wg", "show", WG_IF, "public-key").stdout.strip(),
+                               "endpoint": self.server.endpoint, "ouverts": ouverts()})
         if self.path not in ("/noeud/agreger", "/noeud/telephone"):
             return self._json({"erreur": "inconnu"}, 404)
         ip = (self.headers.get("CF-Connecting-IP") or self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
@@ -343,6 +469,7 @@ def main():
     if os.geteuid() != 0:
         sys.exit("osmo-agregation : root (wg, /etc/asterisk)")
     secret()
+    pare_feu()                      # the clients' firewall, before anything is served
     ep = a.endpoint or endpoint_defaut()
     if ep and ":" not in ep:
         ep += ":51820"
